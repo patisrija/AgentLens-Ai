@@ -103,12 +103,16 @@ def main() -> None:
         inject_styles(st.session_state.get("theme_mode", "dark"))
         st.title("AgentLens AI — Database Configuration Required")
         st.error(str(exc))
+        if getattr(exc, "diagnostics", None):
+            st.caption("Parsed Connection Diagnostics (Credentials Hidden):")
+            st.json(exc.diagnostics)
         st.markdown(
             """
             Configure `DATABASE_URL` in **Streamlit Community Cloud → Manage app → Settings → Secrets**
-            or your local `.env` file using your Supabase PostgreSQL connection string:
+            or your local `.env` file using your Supabase PostgreSQL URI (replace `[YOUR-DATABASE-PASSWORD]`
+            with your actual password and do **not** keep `[` `]` brackets around it):
             ```toml
-            DATABASE_URL = "postgresql://postgres.<project-ref>:<password>@aws-0-<region>.pooler.supabase.com:6543/postgres?sslmode=require"
+            DATABASE_URL = "postgresql://postgres.<project-ref>:<password>@aws-0-<region>.pooler.supabase.com:5432/postgres?sslmode=require"
             ```
             After saving, reboot the app.
             """

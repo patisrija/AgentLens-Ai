@@ -6,7 +6,7 @@ import streamlit as st
 
 from src.auth.service import AuthContext, AuthService
 from src.config import NVIDIA_CURATED_MODELS, AppSettings, mask_secret, sanitize_secret
-from src.db.database import check_database_connection, mask_database_url
+from src.db.database import check_database_connection, describe_database_target, mask_database_url
 from src.db.repository import AgentLensRepository
 from src.db.seed_demo import provision_user_workspace, seed_demo_database
 from src.evaluation.metrics import evaluate_single_trace
@@ -288,7 +288,15 @@ def render(
                                 st.error(msg)
 
         with st.expander("Advanced: Database Connection & Demo Reset", expanded=False):
-            st.code(f"Database Target: {mask_database_url(str(settings.resolve_db_target()))}", language="text")
+            target_val = str(settings.resolve_db_target())
+            st.code(f"Database Target: {mask_database_url(target_val)}", language="text")
+            safe_diag = describe_database_target(target_val)
+            if safe_diag:
+                st.caption(
+                    f"Parsed Endpoint — scheme: `{safe_diag.get('scheme')}` | "
+                    f"host: `{safe_diag.get('hostname')}` | port: `{safe_diag.get('port')}` | "
+                    f"sslmode: `{safe_diag.get('sslmode')}` | mode: `{safe_diag.get('pooler_mode')}`"
+                )
             if st.button("Test PostgreSQL Database Connection (SSL)", key="set_test_db"):
                 ok_db, msg_db, det_db = check_database_connection(settings.resolve_db_target())
                 if ok_db:

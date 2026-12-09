@@ -15,8 +15,10 @@ from src.db.database import (
     build_postgres_connect_kwargs,
     check_database_connection,
     clear_initialized_cache,
+    describe_database_target,
     get_connection,
     mask_database_url,
+    parse_and_normalize_postgres_uri,
     resolve_db_target,
 )
 from src.db.repository import AgentLensRepository
@@ -42,6 +44,49 @@ def test_postgres_dsn_normalization_ssl_and_secret_masking() -> None:
     assert "sslmode" not in local_kwargs
 
 
+def test_supabase_session_pooler_brackets_special_chars_and_url_encoded_passwords() -> None:
+    # 1. Exact Supabase placeholder template must fail cleanly (never unhandled ValueError in _check_bracketed_netloc)
+    placeholder_dsn = (
+        "postgresql://postgres.yumvwozklzbgrmzfedcz:[YOUR-DATABASE-PASSWORD]"
+        "@aws-0-ap-southeast-2.pooler.supabase.com:5432/postgres"
+    )
+    with pytest.raises(DatabaseConfigurationError) as exc_info:
+        parse_and_normalize_postgres_uri(placeholder_dsn)
+    assert "YOUR-DATABASE-PASSWORD" in str(exc_info.value)
+    assert exc_info.value.diagnostics["scheme"] == "postgresql"
+    assert exc_info.value.diagnostics["hostname"] == "aws-0-ap-southeast-2.pooler.supabase.com"
+    assert exc_info.value.diagnostics["port"] == 5432
+    assert "YOUR-DATABASE-PASSWORD" not in mask_database_url(placeholder_dsn)
+
+    # 2. Password containing raw special characters including brackets, @, #, / must percent-encode safely
+    raw_special_dsn = (
+        "postgresql://postgres.yumvwozklzbgrmzfedcz:P@ss[123]#/%ok"
+        "@aws-0-ap-southeast-2.pooler.supabase.com:5432/postgres"
+    )
+    norm_dsn, diag = build_postgres_connect_kwargs(raw_special_dsn)
+    assert diag["sslmode"] == "require"
+    norm_uri, parsed_diag = parse_and_normalize_postgres_uri(raw_special_dsn)
+    assert "P%40ss%5B123%5D%23%2F%25ok@" in norm_uri
+    assert parsed_diag["hostname"] == "aws-0-ap-southeast-2.pooler.supabase.com"
+    assert parsed_diag["port"] == 5432
+    assert parsed_diag["pooler_mode"] == "session"
+    assert "P@ss" not in mask_database_url(raw_special_dsn)
+
+    # 3. Already URL-encoded password must not be double-encoded
+    encoded_dsn = (
+        "postgresql://postgres.yumvwozklzbgrmzfedcz:My%40Pass%5B9%5D"
+        "@aws-0-ap-southeast-2.pooler.supabase.com:5432/postgres?sslmode=require"
+    )
+    norm_enc, diag_enc = parse_and_normalize_postgres_uri(encoded_dsn)
+    assert "My%40Pass%5B9%5D@" in norm_enc
+    assert diag_enc["sslmode"] == "require"
+    assert "My%40Pass" not in str(describe_database_target(encoded_dsn))
+
+    # 4. Malformed bracketed hostname must raise DatabaseConfigurationError instead of urlparse ValueError
+    with pytest.raises(DatabaseConfigurationError):
+        parse_and_normalize_postgres_uri("postgresql://postgres:Secret123@bad[host]:5432/postgres")
+
+
 def test_missing_database_url_raises_clear_config_error() -> None:
     with patch.dict("os.environ", {}, clear=True):
         with patch("streamlit.secrets", {}):
@@ -60,7 +105,21 @@ def test_postgres_connection_error_never_exposes_password() -> None:
         assert "***" in str(exc_info.value)
 
 
-@pytest.mark.skipif(not get_database_url(), reason="Set DATABASE_URL to run live Supabase PostgreSQL integration tests")
+def _has_real_database_url() -> bool:
+    dsn = get_database_url()
+    if not dsn:
+        return False
+    try:
+        parse_and_normalize_postgres_uri(dsn)
+        return True
+    except DatabaseConfigurationError:
+        return False
+
+
+@pytest.mark.skipif(
+    not _has_real_database_url(),
+    reason="Set valid non-placeholder DATABASE_URL to run live Supabase PostgreSQL integration tests",
+)
 def test_live_supabase_postgresql_auth_and_persistence() -> None:
     """Verify real signup, hashed session, logout, restart reload, and workspace isolation on Supabase PostgreSQL."""
     dsn = get_database_url()

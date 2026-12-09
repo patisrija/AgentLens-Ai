@@ -1,13 +1,14 @@
-"""PostgreSQL (Supabase) connection lifecycle and safe non-destructive schema migrations."""
+"""PostgreSQL (Supabase) connection lifecycle, safe URI validation, and non-destructive migrations."""
 
 from __future__ import annotations
 
+import re
 import threading
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
-from urllib.parse import urlparse, urlunparse
+from urllib.parse import parse_qs, quote, unquote, urlparse, urlunparse
 
 import psycopg
 from psycopg.rows import dict_row
@@ -17,12 +18,33 @@ from src.db.schema import SCHEMA_STATEMENTS
 
 
 class DatabaseConfigurationError(RuntimeError):
-    """Raised when DATABASE_URL is missing or invalid."""
+    """Raised when DATABASE_URL is missing, malformed, or unreachable."""
+
+    def __init__(self, message: str, diagnostics: Optional[Dict[str, Any]] = None) -> None:
+        self.diagnostics = diagnostics or {}
+        super().__init__(message)
 
 
 _INIT_LOCK = threading.Lock()
 _INITIALIZED_TARGETS: set[str] = set()
 _TEST_CONNECTION_FACTORY: Optional[Callable[[Any], Any]] = None
+
+_PG_AUTH_RE = re.compile(
+    r"^(?:(?P<userinfo>.+)@)?"
+    r"(?P<hostport>(?:\[[0-9a-fA-F:]+\]|[^/?#\[\]@]+))"
+    r"(?P<tail>[/?#].*)?$"
+)
+_IPV6_HOSTPORT_RE = re.compile(r"^\[[0-9a-fA-F:]+\](?::\d+)?$")
+_RESERVED_UNENCODED_PW_CHARS = set("[]@:/?# +&=")
+_PLACEHOLDER_PASSWORDS = {
+    "[YOUR-DATABASE-PASSWORD]",
+    "YOUR-DATABASE-PASSWORD",
+    "[PASSWORD]",
+    "<PASSWORD>",
+    "<YOUR-DB-PASSWORD>",
+    "<YOUR-DATABASE-PASSWORD>",
+    "YOUR_ACTUAL_PASSWORD",
+}
 
 
 def register_test_connection_factory(
@@ -39,40 +61,203 @@ def clear_initialized_cache() -> None:
         _INITIALIZED_TARGETS.clear()
 
 
+def _needs_percent_encoding(raw_val: str) -> bool:
+    if any(ch in _RESERVED_UNENCODED_PW_CHARS for ch in raw_val):
+        return True
+    # Detect bare '%' that is not part of a valid %XX hex escape
+    stripped_escapes = re.sub(r"%[0-9a-fA-F]{2}", "", raw_val)
+    return "%" in stripped_escapes
+
+
+def _encode_credential_component(raw_val: str, safe_chars: str = "") -> str:
+    if not raw_val:
+        return raw_val
+    if _needs_percent_encoding(raw_val):
+        return quote(raw_val, safe=safe_chars)
+    return raw_val
+
+
+def _validate_hostport(hostport: str) -> Tuple[str, int]:
+    """Validate authority host[:port] cleanly before calling urlparse."""
+    if not hostport:
+        raise DatabaseConfigurationError("DATABASE_URL is missing a PostgreSQL hostname.")
+    if "[" in hostport or "]" in hostport:
+        if not _IPV6_HOSTPORT_RE.match(hostport):
+            raise DatabaseConfigurationError(
+                "DATABASE_URL contains an invalid bracketed host. Check for stray '[' or ']' "
+                "characters or replace placeholder brackets around your password."
+            )
+        if hostport.endswith("]"):
+            return hostport, 5432
+        host_part, port_str = hostport.rsplit(":", 1)
+        port_num = int(port_str)
+        if not (1 <= port_num <= 65535):
+            raise DatabaseConfigurationError("DATABASE_URL port must be between 1 and 65535.")
+        return host_part, port_num
+
+    if ":" in hostport:
+        host_part, port_str = hostport.rsplit(":", 1)
+        if not host_part or not port_str.isdigit():
+            raise DatabaseConfigurationError(
+                "DATABASE_URL has a malformed host:port section (unencoded ':' in password or invalid port)."
+            )
+        port_num = int(port_str)
+        if not (1 <= port_num <= 65535):
+            raise DatabaseConfigurationError("DATABASE_URL port must be between 1 and 65535.")
+        return host_part, port_num
+
+    return hostport, 5432
+
+
+def parse_and_normalize_postgres_uri(raw_dsn: str) -> Tuple[str, Dict[str, Any]]:
+    """Validate and normalize a PostgreSQL / Supabase URI safely without failing in urlparse.
+
+    Returns (normalized_dsn, safe_diagnostics_without_credentials).
+    """
+    raw = str(raw_dsn or "").strip()
+    while len(raw) >= 2 and ((raw[0] == '"' and raw[-1] == '"') or (raw[0] == "'" and raw[-1] == "'")):
+        raw = raw[1:-1].strip()
+
+    if not raw or "://" not in raw:
+        raise DatabaseConfigurationError(
+            "DATABASE_URL must be a valid PostgreSQL URI starting with postgresql:// or postgres://."
+        )
+
+    scheme_raw, rest = raw.split("://", 1)
+    scheme = scheme_raw.strip().lower()
+    if scheme not in {"postgres", "postgresql"}:
+        raise DatabaseConfigurationError(
+            f"Unsupported DATABASE_URL scheme '{scheme_raw}'. Expected postgresql:// or postgres://."
+        )
+    norm_scheme = "postgresql"
+
+    match = _PG_AUTH_RE.match(rest)
+    if not match:
+        raise DatabaseConfigurationError(
+            "DATABASE_URL has an invalid authority or unencoded bracketed host. "
+            "Verify the Supabase connection URI format: postgresql://user:password@host:5432/postgres"
+        )
+
+    userinfo = match.group("userinfo") or ""
+    hostport = match.group("hostport") or ""
+    tail = match.group("tail") or "/postgres"
+
+    host, port = _validate_hostport(hostport)
+    parsed_tail = urlparse(f"{norm_scheme}://placeholder{tail if tail.startswith(('/', '?')) else '/' + tail}")
+    db_name = (parsed_tail.path or "/postgres").lstrip("/") or "postgres"
+    query_params = parse_qs(parsed_tail.query)
+
+    sslmode = (query_params.get("sslmode", [""])[0] or "").strip().lower()
+    if not sslmode:
+        sslmode = "disable" if host.lower() in {"localhost", "127.0.0.1", "::1"} else "require"
+
+    pooler_mode = "session" if port == 5432 else ("transaction" if port == 6543 else "custom")
+    safe_diag: Dict[str, Any] = {
+        "scheme": norm_scheme,
+        "hostname": host,
+        "port": port,
+        "database": db_name,
+        "sslmode": sslmode,
+        "pooler_mode": pooler_mode,
+        "is_supabase_pooler": "pooler.supabase.com" in host.lower(),
+    }
+
+    safe_userinfo = ""
+    if userinfo:
+        user_raw, has_colon, pw_raw = userinfo.partition(":")
+        pw_trimmed = pw_raw.strip()
+        if has_colon and (
+            pw_trimmed.upper() in _PLACEHOLDER_PASSWORDS
+            or (pw_trimmed.startswith("[") and pw_trimmed.endswith("]") and "password" in pw_trimmed.lower())
+        ):
+            raise DatabaseConfigurationError(
+                "DATABASE_URL still contains the Supabase placeholder password (`[YOUR-DATABASE-PASSWORD]`). "
+                "Replace it with your actual Supabase database password without square brackets `[` `]`.",
+                diagnostics=safe_diag,
+            )
+
+        safe_user = _encode_credential_component(user_raw, safe_chars="._-")
+        if has_colon:
+            safe_pw = _encode_credential_component(pw_raw, safe_chars="")
+            safe_userinfo = f"{safe_user}:{safe_pw}"
+        else:
+            safe_userinfo = safe_user
+
+    normalized_authority = f"{safe_userinfo}@{hostport}" if safe_userinfo else hostport
+    norm_path = parsed_tail.path or "/postgres"
+    normalized_dsn = urlunparse((norm_scheme, normalized_authority, norm_path, "", parsed_tail.query, ""))
+
+    # Verify normalized URI parses cleanly with stdlib urlparse as final invariant check
+    try:
+        verified = urlparse(normalized_dsn)
+        safe_diag["hostname"] = verified.hostname or host
+        safe_diag["port"] = verified.port or port
+    except ValueError as exc:
+        raise DatabaseConfigurationError(
+            f"DATABASE_URL failed URI validation ({exc}). Safe target: {norm_scheme}://{host}:{port}/{db_name}",
+            diagnostics=safe_diag,
+        ) from exc
+
+    return normalized_dsn, safe_diag
+
+
+def describe_database_target(dsn: str) -> Dict[str, Any]:
+    """Return safe, secret-free PostgreSQL diagnostics (scheme, hostname, port, database, sslmode)."""
+    raw = str(dsn or "").strip()
+    if not raw or not is_postgres_url(raw):
+        return {}
+    try:
+        _, diag = parse_and_normalize_postgres_uri(raw)
+        return diag
+    except DatabaseConfigurationError as exc:
+        return dict(exc.diagnostics)
+    except Exception:
+        return {}
+
+
 def mask_database_url(dsn: str) -> str:
-    """Return a masked PostgreSQL URL without exposing the password."""
+    """Return a masked PostgreSQL URL without ever exposing user password or crashing on invalid URIs."""
     raw = str(dsn or "").strip()
     if not raw:
         return "Not Set"
     try:
-        parsed = urlparse(raw)
-        host = parsed.hostname or "unknown-host"
-        port = f":{parsed.port}" if parsed.port else ""
+        norm_dsn, diag = parse_and_normalize_postgres_uri(raw)
+        parsed = urlparse(norm_dsn)
         user = parsed.username or "postgres"
         pw_mask = ":***" if parsed.password else ""
-        db_name = parsed.path or "/postgres"
-        netloc = f"{user}{pw_mask}@{host}{port}"
-        return urlunparse((parsed.scheme or "postgresql", netloc, db_name, "", "", ""))
+        host = diag.get("hostname", "unknown-host")
+        port = f":{diag['port']}" if diag.get("port") else ""
+        db_name = f"/{diag.get('database', 'postgres')}"
+        return f"{diag.get('scheme', 'postgresql')}://{user}{pw_mask}@{host}{port}{db_name}"
     except Exception:
-        return "postgresql://***@configured"
+        # Regex fallback strips any userinfo password safely even on malformed URIs
+        return re.sub(r"(postgres(?:ql)?://[^:/@\s]+):[^@\s]+@", r"\1:***@", raw)
 
 
 def _sanitize_db_error(err: Exception, dsn: str = "") -> str:
-    """Remove any embedded credentials from PostgreSQL exception diagnostics."""
+    """Remove any embedded credentials (raw or URL-encoded) from PostgreSQL exception diagnostics."""
     msg = str(err)
     if dsn:
-        parsed = urlparse(dsn)
-        if parsed.password:
-            msg = msg.replace(parsed.password, "***")
         msg = msg.replace(dsn, mask_database_url(dsn))
+        try:
+            parsed = urlparse(dsn)
+            if parsed.password:
+                msg = msg.replace(parsed.password, "***")
+                decoded_pw = unquote(parsed.password)
+                if decoded_pw:
+                    msg = msg.replace(decoded_pw, "***")
+        except Exception:
+            pass
+    msg = re.sub(r"(postgres(?:ql)?://[^:/@\s]+):[^@\s]+@", r"\1:***@", msg)
     return msg
 
 
 def resolve_db_target(db_target: Any = None) -> Any:
     """Resolve an explicit database target (PostgreSQL DSN or test Path) or read DATABASE_URL."""
     if db_target is not None and str(db_target).strip() != "":
-        if isinstance(db_target, str) and db_target.strip().startswith("postgres://"):
-            return "postgresql://" + db_target.strip()[len("postgres://") :]
+        if isinstance(db_target, str) and is_postgres_url(db_target):
+            norm_dsn, _ = parse_and_normalize_postgres_uri(db_target)
+            return norm_dsn
         return db_target
 
     dsn = get_database_url()
@@ -81,21 +266,14 @@ def resolve_db_target(db_target: Any = None) -> Any:
             "DATABASE_URL is not configured. Add your Supabase PostgreSQL connection string "
             "to Streamlit Cloud Secrets (App Settings -> Secrets) or your local .env file."
         )
-    if not is_postgres_url(dsn):
-        raise DatabaseConfigurationError(
-            "DATABASE_URL must be a valid PostgreSQL connection string starting with postgresql:// or postgres://."
-        )
-    return dsn
+    norm_dsn, _ = parse_and_normalize_postgres_uri(dsn)
+    return norm_dsn
 
 
 def build_postgres_connect_kwargs(dsn: str) -> Tuple[str, Dict[str, Any]]:
     """Prepare psycopg v3 connection arguments with SSL enforced for remote Supabase hosts."""
-    norm_dsn = str(dsn).strip()
-    if norm_dsn.startswith("postgres://"):
-        norm_dsn = "postgresql://" + norm_dsn[len("postgres://") :]
-
-    parsed = urlparse(norm_dsn)
-    host = (parsed.hostname or "").lower()
+    norm_dsn, diag = parse_and_normalize_postgres_uri(dsn)
+    host = str(diag.get("hostname", "")).lower()
     kwargs: Dict[str, Any] = {
         "row_factory": dict_row,
         "prepare_threshold": None,
@@ -118,11 +296,13 @@ def get_connection(db_target: Any = None) -> Iterator[Any]:
                 f"Expected PostgreSQL DATABASE_URL (got unsupported target '{target}')."
             )
         dsn, kwargs = build_postgres_connect_kwargs(str(target))
+        diag = describe_database_target(dsn)
         try:
             conn = psycopg.connect(dsn, **kwargs)
         except Exception as exc:
             raise DatabaseConfigurationError(
-                f"PostgreSQL connection failed ({mask_database_url(dsn)}): {_sanitize_db_error(exc, dsn)}"
+                f"PostgreSQL connection failed ({mask_database_url(dsn)}): {_sanitize_db_error(exc, dsn)}",
+                diagnostics=diag,
             ) from exc
 
     try:
@@ -242,6 +422,7 @@ def check_database_connection(db_target: Any = None) -> Tuple[bool, str, Dict[st
         init_db(target)
         with get_connection(target) as conn:
             if is_postgres_url(target):
+                diag = describe_database_target(str(target))
                 row = conn.execute(
                     "SELECT 1 AS ok, current_database() AS db_name, version() AS pg_version"
                 ).fetchone()
@@ -250,7 +431,12 @@ def check_database_connection(db_target: Any = None) -> Tuple[bool, str, Dict[st
                     True,
                     f"Connected to PostgreSQL ({mask_database_url(str(target))}) with SSL.",
                     {
+                        "scheme": diag.get("scheme", "postgresql"),
+                        "hostname": diag.get("hostname", ""),
+                        "port": diag.get("port", 5432),
                         "database": row["db_name"],
+                        "sslmode": diag.get("sslmode", "require"),
+                        "pooler_mode": diag.get("pooler_mode", "session"),
                         "version": str(row["pg_version"]).split(",")[0],
                         "registered_users": int(user_row["cnt"]),
                         "target": mask_database_url(str(target)),
@@ -262,8 +448,10 @@ def check_database_connection(db_target: Any = None) -> Tuple[bool, str, Dict[st
                 "Connected to local test database adapter.",
                 {"registered_users": int(row["cnt"]), "target": str(target)},
             )
+    except DatabaseConfigurationError as exc:
+        return False, str(exc), exc.diagnostics
     except Exception as exc:
-        return False, str(exc), {}
+        return False, _sanitize_db_error(exc, str(db_target or "")), {}
 
 
 def is_db_empty(db_target: Any = None, workspace_id: str = "ws_demo") -> bool:
