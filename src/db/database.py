@@ -152,8 +152,13 @@ def parse_and_normalize_postgres_uri(raw_dsn: str) -> Tuple[str, Dict[str, Any]]
         sslmode = "disable" if host.lower() in {"localhost", "127.0.0.1", "::1"} else "require"
 
     pooler_mode = "session" if port == 5432 else ("transaction" if port == 6543 else "custom")
+    raw_user = ""
+    if userinfo:
+        raw_user_part, _, _ = userinfo.partition(":")
+        raw_user = unquote(raw_user_part)
     safe_diag: Dict[str, Any] = {
         "scheme": norm_scheme,
+        "username": raw_user or "postgres",
         "hostname": host,
         "port": port,
         "database": db_name,
@@ -192,6 +197,8 @@ def parse_and_normalize_postgres_uri(raw_dsn: str) -> Tuple[str, Dict[str, Any]]
         verified = urlparse(normalized_dsn)
         safe_diag["hostname"] = verified.hostname or host
         safe_diag["port"] = verified.port or port
+        if verified.username:
+            safe_diag["username"] = unquote(verified.username)
     except ValueError as exc:
         raise DatabaseConfigurationError(
             f"DATABASE_URL failed URI validation ({exc}). Safe target: {norm_scheme}://{host}:{port}/{db_name}",
@@ -271,16 +278,26 @@ def resolve_db_target(db_target: Any = None) -> Any:
 
 
 def build_postgres_connect_kwargs(dsn: str) -> Tuple[str, Dict[str, Any]]:
-    """Prepare psycopg v3 connection arguments with SSL enforced for remote Supabase hosts."""
+    """Prepare discrete psycopg v3 connection parameters preserving full Supabase pooler username & SSL."""
     norm_dsn, diag = parse_and_normalize_postgres_uri(dsn)
-    host = str(diag.get("hostname", "")).lower()
+    parsed = urlparse(norm_dsn)
+    host = str(diag.get("hostname", "")).strip()
+    port = int(diag.get("port", 5432))
+    dbname = str(diag.get("database", "postgres"))
+    full_user = unquote(parsed.username) if parsed.username else str(diag.get("username", "postgres"))
     kwargs: Dict[str, Any] = {
+        "host": host,
+        "port": port,
+        "dbname": dbname,
+        "user": full_user,
         "row_factory": dict_row,
         "prepare_threshold": None,
         "connect_timeout": 15,
     }
-    if "sslmode=" not in norm_dsn.lower() and host not in {"localhost", "127.0.0.1", "::1"}:
-        kwargs["sslmode"] = "require"
+    if parsed.password is not None:
+        kwargs["password"] = unquote(parsed.password)
+    if "sslmode=" in norm_dsn.lower() or host.lower() not in {"localhost", "127.0.0.1", "::1"}:
+        kwargs["sslmode"] = str(diag.get("sslmode") or "require")
     return norm_dsn, kwargs
 
 
@@ -298,10 +315,20 @@ def get_connection(db_target: Any = None) -> Iterator[Any]:
         dsn, kwargs = build_postgres_connect_kwargs(str(target))
         diag = describe_database_target(dsn)
         try:
-            conn = psycopg.connect(dsn, **kwargs)
+            conn = psycopg.connect(**kwargs)
         except Exception as exc:
+            err_text = _sanitize_db_error(exc, dsn)
+            extra = ""
+            if "password authentication failed" in err_text.lower() and diag.get("is_supabase_pooler"):
+                sent_user = str(kwargs.get("user", diag.get("username", "")))
+                extra = (
+                    f" [Verified pooler username sent: '{sent_user}' to {kwargs.get('host')}:{kwargs.get('port')} "
+                    f"with sslmode='{kwargs.get('sslmode', 'require')}'. Supabase's pooler reports backend role "
+                    f"'postgres' in FATAL errors, meaning the password in DATABASE_URL was rejected for project "
+                    f"'{sent_user.split('.', 1)[-1]}'.]"
+                )
             raise DatabaseConfigurationError(
-                f"PostgreSQL connection failed ({mask_database_url(dsn)}): {_sanitize_db_error(exc, dsn)}",
+                f"PostgreSQL connection failed ({mask_database_url(dsn)}): {err_text}{extra}",
                 diagnostics=diag,
             ) from exc
 

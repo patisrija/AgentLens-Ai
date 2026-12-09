@@ -35,6 +35,11 @@ def test_postgres_dsn_normalization_ssl_and_secret_masking() -> None:
 
     dsn, kwargs = build_postgres_connect_kwargs(raw)
     assert dsn.startswith("postgresql://")
+    assert kwargs["user"] == "postgres.proj"
+    assert kwargs["password"] == "MyS3cretPw"
+    assert kwargs["host"] == "aws-0-us-east-1.pooler.supabase.com"
+    assert kwargs["port"] == 6543
+    assert kwargs["dbname"] == "postgres"
     assert kwargs["sslmode"] == "require"
     assert kwargs["prepare_threshold"] is None
     assert kwargs["connect_timeout"] == 15
@@ -42,6 +47,7 @@ def test_postgres_dsn_normalization_ssl_and_secret_masking() -> None:
     # Localhost does not force remote sslmode unless explicitly provided
     _, local_kwargs = build_postgres_connect_kwargs("postgresql://postgres:pw@localhost:5432/postgres")
     assert "sslmode" not in local_kwargs
+    assert local_kwargs["user"] == "postgres"
 
 
 def test_supabase_session_pooler_brackets_special_chars_and_url_encoded_passwords() -> None:
@@ -63,9 +69,14 @@ def test_supabase_session_pooler_brackets_special_chars_and_url_encoded_password
         "postgresql://postgres.yumvwozklzbgrmzfedcz:P@ss[123]#/%ok"
         "@aws-0-ap-southeast-2.pooler.supabase.com:5432/postgres"
     )
-    norm_dsn, diag = build_postgres_connect_kwargs(raw_special_dsn)
-    assert diag["sslmode"] == "require"
+    norm_dsn, kw_special = build_postgres_connect_kwargs(raw_special_dsn)
+    assert kw_special["sslmode"] == "require"
+    assert kw_special["user"] == "postgres.yumvwozklzbgrmzfedcz"
+    assert kw_special["password"] == "P@ss[123]#/%ok"
+    assert kw_special["host"] == "aws-0-ap-southeast-2.pooler.supabase.com"
+    assert kw_special["port"] == 5432
     norm_uri, parsed_diag = parse_and_normalize_postgres_uri(raw_special_dsn)
+    assert parsed_diag["username"] == "postgres.yumvwozklzbgrmzfedcz"
     assert "P%40ss%5B123%5D%23%2F%25ok@" in norm_uri
     assert parsed_diag["hostname"] == "aws-0-ap-southeast-2.pooler.supabase.com"
     assert parsed_diag["port"] == 5432
@@ -96,13 +107,17 @@ def test_missing_database_url_raises_clear_config_error() -> None:
 
 
 def test_postgres_connection_error_never_exposes_password() -> None:
-    secret_dsn = "postgresql://postgres:UltraSecretPass987@db.example.supabase.co:5432/postgres"
-    with patch("src.db.database.psycopg.connect", side_effect=psycopg.OperationalError(f"auth failed for {secret_dsn}")):
+    secret_dsn = "postgresql://postgres.proj123:UltraSecretPass987@aws-0-ap-southeast-2.pooler.supabase.com:5432/postgres"
+    with patch("src.db.database.psycopg.connect", side_effect=psycopg.OperationalError(f"auth failed for {secret_dsn}")) as mock_conn:
         with pytest.raises(DatabaseConfigurationError) as exc_info:
             with get_connection(secret_dsn):
                 pass
         assert "UltraSecretPass987" not in str(exc_info.value)
         assert "***" in str(exc_info.value)
+        assert mock_conn.call_args.kwargs["user"] == "postgres.proj123"
+        assert mock_conn.call_args.kwargs["host"] == "aws-0-ap-southeast-2.pooler.supabase.com"
+        assert mock_conn.call_args.kwargs["port"] == 5432
+        assert mock_conn.call_args.kwargs["sslmode"] == "require"
 
 
 def _has_real_database_url() -> bool:

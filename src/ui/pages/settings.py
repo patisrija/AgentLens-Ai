@@ -294,6 +294,7 @@ def render(
             if safe_diag:
                 st.caption(
                     f"Parsed Endpoint — scheme: `{safe_diag.get('scheme')}` | "
+                    f"user: `{safe_diag.get('username')}` | "
                     f"host: `{safe_diag.get('hostname')}` | port: `{safe_diag.get('port')}` | "
                     f"sslmode: `{safe_diag.get('sslmode')}` | mode: `{safe_diag.get('pooler_mode')}`"
                 )

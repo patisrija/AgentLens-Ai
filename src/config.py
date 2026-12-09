@@ -27,10 +27,7 @@ def sanitize_secret(value: Optional[str]) -> str:
 
 
 def _get_secret(key: str, default: str = "") -> str:
-    """Read configuration from environment (.env) first, then Streamlit st.secrets safely."""
-    env_val = sanitize_secret(os.getenv(key))
-    if env_val:
-        return env_val
+    """Read configuration from Streamlit st.secrets first (authoritative on Cloud), then .env/environment."""
     try:
         import streamlit as st
 
@@ -46,6 +43,9 @@ def _get_secret(key: str, default: str = "") -> str:
                     return cleaned
     except Exception:
         pass
+    env_val = sanitize_secret(os.getenv(key))
+    if env_val:
+        return env_val
     return default
 
 
@@ -139,10 +139,15 @@ class AppSettings:
             self.db_path = self.database_url or None
 
     def resolve_db_target(self) -> Any:
-        """Return explicit test db_path if provided, otherwise the configured DATABASE_URL."""
+        """Return explicit test Path if provided, otherwise read live DATABASE_URL cleanly."""
+        if isinstance(self.db_path, Path):
+            return self.db_path
+        live_url = get_database_url()
+        if live_url:
+            return live_url
         if self.db_path not in (None, ""):
             return self.db_path
-        return self.database_url or get_database_url()
+        return self.database_url
 
     def has_database(self) -> bool:
         """Return True when a PostgreSQL DATABASE_URL is configured."""
