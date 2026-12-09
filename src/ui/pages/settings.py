@@ -6,6 +6,7 @@ import streamlit as st
 
 from src.auth.service import AuthContext, AuthService
 from src.config import NVIDIA_CURATED_MODELS, AppSettings, mask_secret, sanitize_secret
+from src.db.database import check_database_connection, mask_database_url
 from src.db.repository import AgentLensRepository
 from src.db.seed_demo import provision_user_workspace, seed_demo_database
 from src.evaluation.metrics import evaluate_single_trace
@@ -232,7 +233,7 @@ def render(
         mode_choice = st.radio(
             "Operating Mode",
             [
-                "Demo Mode (Local SQLite & Deterministic Evaluation)",
+                "Demo Mode (PostgreSQL Workspace & Deterministic Evaluation)",
                 "Live Mode (External NVIDIA / OpenAI / Ollama + Langfuse Cloud)",
             ],
             index=0 if settings.demo_mode else 1,
@@ -254,7 +255,7 @@ def render(
             repo.save_app_settings(settings.to_non_secret_dict())
             st.rerun()
 
-        if st.button("Save Workspace Preferences to SQLite", type="primary", key="set_save_prefs"):
+        if st.button("Save Workspace Preferences to Database", type="primary", key="set_save_prefs"):
             repo.save_app_settings(settings.to_non_secret_dict())
             st.success("Saved runtime mode, model preferences, and SLA thresholds (API secrets excluded).")
 
@@ -286,14 +287,21 @@ def render(
                             else:
                                 st.error(msg)
 
-        with st.expander("Advanced: Local Environment & Demo Reset", expanded=False):
-            st.code(f"Database path: {settings.db_path}", language="text")
+        with st.expander("Advanced: Database Connection & Demo Reset", expanded=False):
+            st.code(f"Database Target: {mask_database_url(str(settings.resolve_db_target()))}", language="text")
+            if st.button("Test PostgreSQL Database Connection (SSL)", key="set_test_db"):
+                ok_db, msg_db, det_db = check_database_connection(settings.resolve_db_target())
+                if ok_db:
+                    st.success(msg_db)
+                    st.json(det_db)
+                else:
+                    st.error(msg_db)
             st.caption(
-                "Cloud Deployment Notes: On Streamlit Community Cloud, configure `NVIDIA_API_KEY`, "
-                "`LANGFUSE_SECRET_KEY`, `LANGFUSE_PUBLIC_KEY`, and `LANGFUSE_HOST` under App Settings -> Secrets. "
-                "Local SQLite storage (`data/agentlens.db`) is ephemeral across Community Cloud restarts."
+                "Cloud Deployment Notes: Configure `DATABASE_URL`, `NVIDIA_API_KEY`, "
+                "`LANGFUSE_SECRET_KEY`, `LANGFUSE_PUBLIC_KEY`, and `LANGFUSE_HOST` under Streamlit App Settings -> Secrets. "
+                "User accounts, sessions, workspaces, and executions persist permanently in Supabase PostgreSQL."
             )
             if st.button("Reset & Reseed Demo Workspace Data", key="set_reset_db"):
-                seed_demo_database(settings.db_path, force_reset=True)
+                seed_demo_database(settings.resolve_db_target(), force_reset=True)
                 st.success("Demo Workspace reset and reseeded cleanly.")
                 st.rerun()

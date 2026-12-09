@@ -135,8 +135,8 @@ def _render_faq_and_footer() -> None:
         )
     with st.expander("How are my NVIDIA and Langfuse API keys protected?"):
         st.write(
-            "Keys are read from your local .env file or entered in password-masked session fields on the server. "
-            "They are never stored in SQLite, never committed to git, and never included in logs or reports."
+            "Keys are read from your .env or Streamlit Secrets configuration on the server. "
+            "They are never stored in PostgreSQL, never committed to git, and never included in logs or reports."
         )
     with st.expander("Can I connect an agent built outside AgentLens AI?"):
         st.write(

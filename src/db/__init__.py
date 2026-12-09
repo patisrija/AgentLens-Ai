@@ -1,1 +1,1 @@
-"""SQLite persistence layer for AgentLens AI."""
+"""PostgreSQL persistence layer for AgentLens AI."""

@@ -6,7 +6,7 @@ import streamlit as st
 
 from src.auth.service import AuthContext, AuthService
 from src.config import AppSettings
-from src.db.database import init_db
+from src.db.database import DatabaseConfigurationError, init_db, resolve_db_target
 from src.db.repository import AgentLensRepository
 from src.db.seed_demo import seed_demo_database
 from src.external.ingest_server import ensure_ingest_server_running
@@ -95,22 +95,40 @@ def _on_sidebar_theme_change(app_settings: AppSettings, repo: AgentLensRepositor
 
 def main() -> None:
     base_settings = AppSettings()
-    init_db(base_settings.db_path)
     try:
-        ensure_ingest_server_running(base_settings.db_path)
+        db_target = resolve_db_target(base_settings.resolve_db_target())
+        init_db(db_target)
+        auth_service = AuthService(db_target)
+    except DatabaseConfigurationError as exc:
+        inject_styles(st.session_state.get("theme_mode", "dark"))
+        st.title("AgentLens AI — Database Configuration Required")
+        st.error(str(exc))
+        st.markdown(
+            """
+            Configure `DATABASE_URL` in **Streamlit Community Cloud → Manage app → Settings → Secrets**
+            or your local `.env` file using your Supabase PostgreSQL connection string:
+            ```toml
+            DATABASE_URL = "postgresql://postgres.<project-ref>:<password>@aws-0-<region>.pooler.supabase.com:6543/postgres?sslmode=require"
+            ```
+            After saving, reboot the app.
+            """
+        )
+        return
+
+    try:
+        ensure_ingest_server_running(db_target)
     except Exception:
         pass
-    auth_service = AuthService(base_settings.db_path)
 
     if "demo_seeded_once" not in st.session_state:
-        seed_demo_database(base_settings.db_path, force_reset=False)
+        seed_demo_database(db_target, force_reset=False)
         st.session_state["demo_seeded_once"] = True
 
     auth_ctx = _get_auth_context(auth_service)
 
     # Resolve workspace settings early so theme CSS injects accurately before rendering
     if auth_ctx is not None:
-        repo = AgentLensRepository(base_settings.db_path, workspace_id=auth_ctx.workspace_id)
+        repo = AgentLensRepository(db_target, workspace_id=auth_ctx.workspace_id)
         app_settings = _load_workspace_settings(repo)
         if "theme_mode" not in st.session_state:
             st.session_state["theme_mode"] = app_settings.theme_mode

@@ -1,11 +1,12 @@
-"""Authentication, session management, password reset, and workspace provisioning."""
+"""Authentication, session management, password reset, and workspace provisioning (PostgreSQL)."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+import psycopg
 
 from src.auth.security import (
     generate_opaque_token,
@@ -14,8 +15,7 @@ from src.auth.security import (
     validate_registration_inputs,
     verify_password,
 )
-from src.config import DB_PATH
-from src.db.database import get_connection, init_db
+from src.db.database import get_connection, init_db, resolve_db_target
 from src.db.repository import new_id, utc_now_iso
 
 
@@ -37,9 +37,9 @@ class AuthContext:
 class AuthService:
     """Handles account creation, login, session expiration, password reset, and workspace isolation."""
 
-    def __init__(self, db_path: Path = DB_PATH) -> None:
-        self.db_path = db_path
-        init_db(db_path)
+    def __init__(self, db_path: Any = None) -> None:
+        self.db_path = resolve_db_target(db_path)
+        init_db(self.db_path)
 
     def register_user(
         self,
@@ -61,45 +61,48 @@ class AuthService:
         clean_name = full_name.strip()
         ws_title = (workspace_name or f"{clean_name.split()[0]}'s Workspace").strip()
 
-        with get_connection(self.db_path) as conn:
-            existing = conn.execute(
-                "SELECT id FROM users WHERE email = ?", (norm_email,)
-            ).fetchone()
-            if existing:
-                return False, "An account with this email already exists. Please sign in.", None
+        try:
+            with get_connection(self.db_path) as conn:
+                existing = conn.execute(
+                    "SELECT id FROM users WHERE LOWER(email) = %s", (norm_email,)
+                ).fetchone()
+                if existing:
+                    return False, "An account with this email already exists. Please sign in.", None
 
-            user_id = new_id("usr")
-            ws_id = new_id("ws")
-            now = utc_now_iso()
-            pw_hash = hash_password(password)
+                user_id = new_id("usr")
+                ws_id = new_id("ws")
+                now = utc_now_iso()
+                pw_hash = hash_password(password)
 
-            conn.execute(
-                """
-                INSERT INTO users (
-                    id, full_name, email, password_hash, role,
-                    terms_accepted, onboarding_completed, onboarding_step, created_at, last_login_at
+                conn.execute(
+                    """
+                    INSERT INTO users (
+                        id, full_name, email, password_hash, role,
+                        terms_accepted, onboarding_completed, onboarding_step, created_at, last_login_at
+                    )
+                    VALUES (%s, %s, %s, %s, 'owner', 1, 0, 1, %s, %s)
+                    """,
+                    (user_id, clean_name, norm_email, pw_hash, now, now),
                 )
-                VALUES (?, ?, ?, ?, 'owner', 1, 0, 1, ?, ?)
-                """,
-                (user_id, clean_name, norm_email, pw_hash, now, now),
-            )
-            conn.execute(
-                """
-                INSERT INTO workspaces (id, name, owner_user_id, is_demo, retention_days, created_at)
-                VALUES (?, ?, ?, 0, 90, ?)
-                """,
-                (ws_id, ws_title, user_id, now),
-            )
+                conn.execute(
+                    """
+                    INSERT INTO workspaces (id, name, owner_user_id, is_demo, retention_days, created_at)
+                    VALUES (%s, %s, %s, 0, 90, %s)
+                    """,
+                    (ws_id, ws_title, user_id, now),
+                )
 
-            raw_tok, tok_hash = generate_opaque_token("agl_sess")
-            exp = (datetime.now(timezone.utc) + timedelta(hours=24)).isoformat(timespec="seconds")
-            conn.execute(
-                """
-                INSERT INTO user_sessions (token_hash, user_id, workspace_id, remember_me, expires_at, created_at)
-                VALUES (?, ?, ?, 0, ?, ?)
-                """,
-                (tok_hash, user_id, ws_id, exp, now),
-            )
+                raw_tok, tok_hash = generate_opaque_token("agl_sess")
+                exp = (datetime.now(timezone.utc) + timedelta(hours=24)).isoformat(timespec="seconds")
+                conn.execute(
+                    """
+                    INSERT INTO user_sessions (token_hash, user_id, workspace_id, remember_me, expires_at, created_at)
+                    VALUES (%s, %s, %s, 0, %s, %s)
+                    """,
+                    (tok_hash, user_id, ws_id, exp, now),
+                )
+        except psycopg.errors.UniqueViolation:
+            return False, "An account with this email already exists. Please sign in.", None
 
         ctx = AuthContext(
             user_id=user_id,
@@ -124,13 +127,13 @@ class AuthService:
 
         with get_connection(self.db_path) as conn:
             user = conn.execute(
-                "SELECT * FROM users WHERE email = ?", (norm_email,)
+                "SELECT * FROM users WHERE LOWER(email) = %s", (norm_email,)
             ).fetchone()
             if not user or not verify_password(password, user["password_hash"]):
                 return False, "Invalid email or password.", None
 
             ws = conn.execute(
-                "SELECT * FROM workspaces WHERE owner_user_id = ? ORDER BY created_at ASC LIMIT 1",
+                "SELECT * FROM workspaces WHERE owner_user_id = %s ORDER BY created_at ASC LIMIT 1",
                 (user["id"],),
             ).fetchone()
             if not ws:
@@ -140,7 +143,7 @@ class AuthService:
                 conn.execute(
                     """
                     INSERT INTO workspaces (id, name, owner_user_id, is_demo, retention_days, created_at)
-                    VALUES (?, ?, ?, 0, 90, ?)
+                    VALUES (%s, %s, %s, 0, 90, %s)
                     """,
                     (ws_id, ws_name, user["id"], now),
                 )
@@ -150,7 +153,7 @@ class AuthService:
 
             now = utc_now_iso()
             conn.execute(
-                "UPDATE users SET last_login_at = ? WHERE id = ?",
+                "UPDATE users SET last_login_at = %s WHERE id = %s",
                 (now, user["id"]),
             )
             ttl = timedelta(days=30) if remember_me else timedelta(hours=24)
@@ -159,7 +162,7 @@ class AuthService:
             conn.execute(
                 """
                 INSERT INTO user_sessions (token_hash, user_id, workspace_id, remember_me, expires_at, created_at)
-                VALUES (?, ?, ?, ?, ?, ?)
+                VALUES (%s, %s, %s, %s, %s, %s)
                 """,
                 (tok_hash, user["id"], ws_id, 1 if remember_me else 0, exp, now),
             )
@@ -193,7 +196,7 @@ class AuthService:
                 FROM user_sessions s
                 JOIN users u ON s.user_id = u.id
                 JOIN workspaces w ON s.workspace_id = w.id
-                WHERE s.token_hash = ?
+                WHERE s.token_hash = %s
                 """,
                 (tok_hash,),
             ).fetchone()
@@ -203,7 +206,7 @@ class AuthService:
             if exp.tzinfo is None:
                 exp = exp.replace(tzinfo=timezone.utc)
             if datetime.now(timezone.utc) >= exp:
-                conn.execute("DELETE FROM user_sessions WHERE token_hash = ?", (tok_hash,))
+                conn.execute("DELETE FROM user_sessions WHERE token_hash = %s", (tok_hash,))
                 return None
             return AuthContext(
                 user_id=row["user_id"],
@@ -223,7 +226,7 @@ class AuthService:
             return
         tok_hash = hash_token_sha256(raw_token)
         with get_connection(self.db_path) as conn:
-            conn.execute("DELETE FROM user_sessions WHERE token_hash = ?", (tok_hash,))
+            conn.execute("DELETE FROM user_sessions WHERE token_hash = %s", (tok_hash,))
 
     def switch_workspace(self, raw_token: Optional[str], workspace_id: str) -> Optional[AuthContext]:
         """Switch active workspace if owned by the authenticated user."""
@@ -233,13 +236,13 @@ class AuthService:
         tok_hash = hash_token_sha256(raw_token)
         with get_connection(self.db_path) as conn:
             ws = conn.execute(
-                "SELECT * FROM workspaces WHERE id = ? AND owner_user_id = ?",
+                "SELECT * FROM workspaces WHERE id = %s AND owner_user_id = %s",
                 (workspace_id, ctx.user_id),
             ).fetchone()
             if not ws:
                 return None
             conn.execute(
-                "UPDATE user_sessions SET workspace_id = ? WHERE token_hash = ?",
+                "UPDATE user_sessions SET workspace_id = %s WHERE token_hash = %s",
                 (workspace_id, tok_hash),
             )
         ctx.workspace_id = ws["id"]
@@ -251,7 +254,7 @@ class AuthService:
         """List all workspaces owned by a user."""
         with get_connection(self.db_path) as conn:
             rows = conn.execute(
-                "SELECT * FROM workspaces WHERE owner_user_id = ? ORDER BY created_at ASC",
+                "SELECT * FROM workspaces WHERE owner_user_id = %s ORDER BY created_at ASC",
                 (user_id,),
             ).fetchall()
             return [dict(r) for r in rows]
@@ -267,7 +270,7 @@ class AuthService:
             conn.execute(
                 """
                 INSERT INTO workspaces (id, name, owner_user_id, is_demo, retention_days, created_at)
-                VALUES (?, ?, ?, 0, 90, ?)
+                VALUES (%s, %s, %s, 0, 90, %s)
                 """,
                 (ws_id, clean, user_id, now),
             )
@@ -276,14 +279,14 @@ class AuthService:
     def update_workspace_retention(self, workspace_id: str, retention_days: int) -> None:
         with get_connection(self.db_path) as conn:
             conn.execute(
-                "UPDATE workspaces SET retention_days = ? WHERE id = ?",
+                "UPDATE workspaces SET retention_days = %s WHERE id = %s",
                 (int(retention_days), workspace_id),
             )
 
     def get_workspace(self, workspace_id: str) -> Optional[Dict[str, Any]]:
         with get_connection(self.db_path) as conn:
             row = conn.execute(
-                "SELECT * FROM workspaces WHERE id = ?", (workspace_id,)
+                "SELECT * FROM workspaces WHERE id = %s", (workspace_id,)
             ).fetchone()
             return dict(row) if row else None
 
@@ -294,8 +297,8 @@ class AuthService:
             conn.execute(
                 """
                 UPDATE users
-                SET onboarding_step = ?, onboarding_completed = ?
-                WHERE id = ?
+                SET onboarding_step = %s, onboarding_completed = %s
+                WHERE id = %s
                 """,
                 (int(step), 1 if completed else 0, user_id),
             )
@@ -306,7 +309,7 @@ class AuthService:
             return False
         with get_connection(self.db_path) as conn:
             conn.execute(
-                "UPDATE users SET full_name = ? WHERE id = ?",
+                "UPDATE users SET full_name = %s WHERE id = %s",
                 (clean, user_id),
             )
         return True
@@ -316,7 +319,7 @@ class AuthService:
         norm_email = email.strip().lower()
         with get_connection(self.db_path) as conn:
             user = conn.execute(
-                "SELECT id FROM users WHERE email = ?", (norm_email,)
+                "SELECT id FROM users WHERE LOWER(email) = %s", (norm_email,)
             ).fetchone()
             if not user:
                 return False, "No account found for that email address.", None
@@ -325,7 +328,7 @@ class AuthService:
             conn.execute(
                 """
                 INSERT INTO password_reset_tokens (id, user_id, token_hash, expires_at, used, created_at)
-                VALUES (?, ?, ?, ?, 0, ?)
+                VALUES (%s, %s, %s, %s, 0, %s)
                 """,
                 (new_id("prt"), user["id"], code_hash, exp, utc_now_iso()),
             )
@@ -344,14 +347,14 @@ class AuthService:
         code_hash = hash_token_sha256(reset_code)
         with get_connection(self.db_path) as conn:
             user = conn.execute(
-                "SELECT id FROM users WHERE email = ?", (norm_email,)
+                "SELECT id FROM users WHERE LOWER(email) = %s", (norm_email,)
             ).fetchone()
             if not user:
                 return False, "Account not found."
             tok = conn.execute(
                 """
                 SELECT * FROM password_reset_tokens
-                WHERE user_id = ? AND token_hash = ? AND used = 0
+                WHERE user_id = %s AND token_hash = %s AND used = 0
                 ORDER BY created_at DESC LIMIT 1
                 """,
                 (user["id"], code_hash),
@@ -365,14 +368,14 @@ class AuthService:
                 return False, "Reset code has expired. Request a new one."
 
             conn.execute(
-                "UPDATE users SET password_hash = ? WHERE id = ?",
+                "UPDATE users SET password_hash = %s WHERE id = %s",
                 (hash_password(new_password), user["id"]),
             )
             conn.execute(
-                "UPDATE password_reset_tokens SET used = 1 WHERE id = ?",
+                "UPDATE password_reset_tokens SET used = 1 WHERE id = %s",
                 (tok["id"],),
             )
-            conn.execute("DELETE FROM user_sessions WHERE user_id = ?", (user["id"],))
+            conn.execute("DELETE FROM user_sessions WHERE user_id = %s", (user["id"],))
 
         return True, "Password updated. You can now sign in with your new password."
 

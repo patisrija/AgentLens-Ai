@@ -5,14 +5,13 @@ from __future__ import annotations
 import os
 import socket
 import threading
-from pathlib import Path
 from typing import Any, Dict, Optional
 
 import uvicorn
 from fastapi import FastAPI, Header, HTTPException
 
-from src.config import DB_PATH, AppSettings
-from src.db.database import init_db
+from src.config import AppSettings
+from src.db.database import init_db, resolve_db_target
 from src.db.repository import AgentLensRepository
 from src.external.auth import extract_bearer_token, verify_agent_credentials
 from src.external.service import ExternalTraceRequest, ingest_external_execution
@@ -26,7 +25,7 @@ _SERVER_THREAD: Optional[threading.Thread] = None
 
 
 def create_ingest_app(
-    db_path: Path = DB_PATH,
+    db_path: Any = None,
     settings_provider: Optional[Any] = None,
 ) -> FastAPI:
     """Create the FastAPI ingestion application for external agents."""
@@ -36,13 +35,15 @@ def create_ingest_app(
     )
 
     def _get_repo() -> AgentLensRepository:
-        init_db(db_path)
-        return AgentLensRepository(db_path)
+        target = resolve_db_target(db_path)
+        init_db(target)
+        return AgentLensRepository(target)
 
     def _get_settings() -> AppSettings:
         if settings_provider is not None:
             return settings_provider()
-        s = AppSettings(db_path=db_path)
+        target = resolve_db_target(db_path)
+        s = AppSettings(db_path=target)
         repo = _get_repo()
         prefs = repo.load_app_settings()
         if prefs:
@@ -128,7 +129,7 @@ def is_ingest_server_listening(
 
 
 def ensure_ingest_server_running(
-    db_path: Path = DB_PATH,
+    db_path: Any = None,
     host: str = DEFAULT_INGEST_HOST,
     port: int = DEFAULT_INGEST_PORT,
 ) -> str:
@@ -160,5 +161,5 @@ def ensure_ingest_server_running(
 
 
 if __name__ == "__main__":
-    app = create_ingest_app(db_path=DB_PATH)
+    app = create_ingest_app()
     uvicorn.run(app, host=DEFAULT_INGEST_HOST, port=DEFAULT_INGEST_PORT)

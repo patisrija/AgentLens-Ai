@@ -3,17 +3,15 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 from typing import Any, Dict, List
 
 from src.config import (
-    DB_PATH,
     NVIDIA_DEFAULT_BASE_URL,
     NVIDIA_DEFAULT_MODEL,
     AppSettings,
     estimate_cost_usd,
 )
-from src.db.database import clear_all_data, init_db, is_db_empty
+from src.db.database import clear_all_data, init_db, is_db_empty, resolve_db_target
 from src.db.repository import AgentLensRepository, new_id
 from src.evaluation.runner import run_dataset_evaluation
 from src.observability.demo_agents import DEFAULT_AGENTS, KNOWLEDGE_BASE, retrieve_documents
@@ -476,20 +474,21 @@ def _seed_prompts_and_model_configs(repo: AgentLensRepository) -> None:
     )
 
 
-def seed_demo_database(db_path: Path = DB_PATH, force_reset: bool = False) -> bool:
-    """Initialize SQLite and seed agents, 26 evaluation cases across 5 categories, prompt versions, and eval runs."""
+def seed_demo_database(db_path: Any = None, force_reset: bool = False) -> bool:
+    """Initialize PostgreSQL and seed agents, 26 evaluation cases across 5 categories, prompt versions, and eval runs."""
+    target = resolve_db_target(db_path)
     if force_reset:
-        clear_all_data(db_path)
-    elif not is_db_empty(db_path):
-        init_db(db_path)
-        repo = AgentLensRepository(db_path)
+        clear_all_data(target)
+    elif not is_db_empty(target):
+        init_db(target)
+        repo = AgentLensRepository(target)
         if not repo.list_prompt_versions():
             _seed_prompts_and_model_configs(repo)
         return False
 
-    init_db(db_path)
-    repo = AgentLensRepository(db_path)
-    settings = AppSettings(db_path=db_path, demo_mode=True)
+    init_db(target)
+    repo = AgentLensRepository(target)
+    settings = AppSettings(db_path=target, demo_mode=True)
 
     for ag in DEFAULT_AGENTS:
         repo.upsert_agent(
@@ -546,14 +545,15 @@ def seed_demo_database(db_path: Path = DB_PATH, force_reset: bool = False) -> bo
     return True
 
 
-def provision_user_workspace(db_path: Path, workspace_id: str) -> None:
+def provision_user_workspace(db_path: Any, workspace_id: str) -> None:
     """Provision a clean, isolated user workspace with starter agents, prompts, and the 26-case benchmark (0 fake traces)."""
+    target = resolve_db_target(db_path)
     if workspace_id == "ws_demo":
-        seed_demo_database(db_path, force_reset=False)
+        seed_demo_database(target, force_reset=False)
         return
 
-    init_db(db_path)
-    repo = AgentLensRepository(db_path, workspace_id=workspace_id)
+    init_db(target)
+    repo = AgentLensRepository(target, workspace_id=workspace_id)
     if repo.list_agents(include_external=False):
         return
 

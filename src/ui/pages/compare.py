@@ -127,7 +127,7 @@ def render(repo: AgentLensRepository, settings: AppSettings) -> None:
     with tab_ab:
         st.subheader("Run Independent A/B Prompt or Multi-Model Experiment")
         st.caption(
-            "Executes Configuration A and Configuration B independently across the selected benchmark slice and records both runs in SQLite."
+            "Executes Configuration A and Configuration B independently across the selected benchmark slice and records both runs in the database."
         )
         datasets = repo.list_datasets()
         agents = repo.list_agents(include_external=False)

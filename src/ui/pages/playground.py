@@ -227,7 +227,7 @@ def render(repo: AgentLensRepository, settings: AppSettings) -> None:
                 )
             else:
                 st.markdown(
-                    '<span class="sync-pill-local">DEMO / LOCAL SQLITE TRACE</span> (Live Langfuse sync disabled in Demo Mode)',
+                    '<span class="sync-pill-local">DEMO / WORKSPACE DB TRACE</span> (Live Langfuse sync disabled in Demo Mode)',
                     unsafe_allow_html=True,
                 )
 

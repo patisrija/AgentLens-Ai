@@ -63,7 +63,7 @@ def test_login_logout_session_expiration_and_password_reset(tmp_path: Path) -> N
     tok_hash = hash_token_sha256(ctx_in.session_token)
     past = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat(timespec="seconds")
     with get_connection(db_file) as conn:
-        conn.execute("UPDATE user_sessions SET expires_at = ? WHERE token_hash = ?", (past, tok_hash))
+        conn.execute("UPDATE user_sessions SET expires_at = %s WHERE token_hash = %s", (past, tok_hash))
     assert svc.validate_session(ctx_in.session_token) is None
 
     # Password reset flow

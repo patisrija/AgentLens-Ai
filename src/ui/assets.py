@@ -56,7 +56,7 @@ def hero_monitoring_svg() -> str:
       <!-- Bottom Status Bar -->
       <rect x="34" y="264" width="474" height="26" rx="6" fill="#080B12" stroke="#1E293B"/>
       <circle cx="50" cy="277" r="4" fill="#22C55E"/>
-      <text x="62" y="281" fill="#94A3B8" font-size="10" font-family="sans-serif">Real-Time Ingestion: SQLite + Langfuse v5 | Zero-Key Demo &amp; Live NVIDIA NIM Supported</text>
+      <text x="62" y="281" fill="#94A3B8" font-size="10" font-family="sans-serif">Real-Time Ingestion: PostgreSQL + Langfuse v5 | Zero-Key Demo &amp; Live NVIDIA NIM Supported</text>
     </svg>
     """
 

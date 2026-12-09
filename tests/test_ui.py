@@ -7,7 +7,11 @@ from pathlib import Path
 from streamlit.testing.v1 import AppTest
 
 
-def test_landing_demo_and_all_seven_saas_pages_render() -> None:
+def test_landing_demo_and_all_seven_saas_pages_render(tmp_path: Path, monkeypatch) -> None:
+    test_db = tmp_path / "ui_smoke.db"
+    monkeypatch.setattr("src.config.get_database_url", lambda: str(test_db))
+    monkeypatch.setattr("src.config.AppSettings.resolve_db_target", lambda self: test_db)
+    monkeypatch.setattr("src.db.database.resolve_db_target", lambda db_target=None: test_db if db_target is None else db_target)
     app_path = Path(__file__).resolve().parent.parent / "app.py"
     at = AppTest.from_file(str(app_path), default_timeout=30)
     at.run()

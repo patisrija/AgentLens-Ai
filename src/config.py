@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 from dotenv import load_dotenv
 
@@ -49,6 +49,18 @@ def _get_secret(key: str, default: str = "") -> str:
     return default
 
 
+def get_database_url() -> str:
+    """Return normalized PostgreSQL DATABASE_URL from environment (.env) or Streamlit secrets."""
+    raw = _get_secret("DATABASE_URL", "")
+    if raw.startswith("postgres://"):
+        raw = "postgresql://" + raw[len("postgres://") :]
+    return raw
+
+
+def is_postgres_url(value: Any) -> bool:
+    """Return True when value looks like a PostgreSQL connection URI."""
+    s = str(value or "").strip().lower()
+    return s.startswith("postgresql://") or s.startswith("postgres://")
 NVIDIA_DEFAULT_BASE_URL = "https://integrate.api.nvidia.com/v1"
 NVIDIA_DEFAULT_MODEL = "nvidia/nemotron-3.5-super-vl-120b-a12b"
 
@@ -117,9 +129,24 @@ class GenerationParams:
 class AppSettings:
     """Runtime application settings supporting Demo Mode and Live Mode."""
 
-    db_path: Path = DB_PATH
+    database_url: str = field(default_factory=get_database_url)
+    db_path: Any = None
     demo_mode: bool = True
     theme_mode: str = "dark"
+
+    def __post_init__(self) -> None:
+        if self.db_path is None:
+            self.db_path = self.database_url or None
+
+    def resolve_db_target(self) -> Any:
+        """Return explicit test db_path if provided, otherwise the configured DATABASE_URL."""
+        if self.db_path not in (None, ""):
+            return self.db_path
+        return self.database_url or get_database_url()
+
+    def has_database(self) -> bool:
+        """Return True when a PostgreSQL DATABASE_URL is configured."""
+        return is_postgres_url(self.resolve_db_target())
 
     # Live LLM provider configuration (OpenAI-compatible)
     llm_provider: str = field(
@@ -229,7 +256,7 @@ class AppSettings:
         )
 
     def to_non_secret_dict(self) -> Dict[str, object]:
-        """Serialize non-secret runtime settings for SQLite persistence."""
+        """Serialize non-secret runtime settings for PostgreSQL persistence."""
         return {
             "demo_mode": self.demo_mode,
             "theme_mode": self.theme_mode,
@@ -252,7 +279,7 @@ class AppSettings:
         }
 
     def apply_non_secret_dict(self, data: Dict[str, object]) -> None:
-        """Restore non-secret preferences loaded from SQLite."""
+        """Restore non-secret preferences loaded from persistent storage."""
         if "demo_mode" in data:
             self.demo_mode = bool(data["demo_mode"])
         if "theme_mode" in data and data["theme_mode"] in {"dark", "light"}:

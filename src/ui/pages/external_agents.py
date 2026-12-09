@@ -130,7 +130,7 @@ def render(repo: AgentLensRepository, settings: AppSettings) -> None:
             new_id_created, new_tok_created = st.session_state.pop("ext_newly_created")
             st.success(f"Registered external agent `{new_id_created}`.")
             st.warning(
-                "Copy your Bearer API token now — only its SHA-256 hash is stored in SQLite."
+                "Copy your Bearer API token now — only its SHA-256 hash is stored in the database."
             )
             st.code(new_tok_created, language="text")
 

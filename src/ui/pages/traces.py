@@ -1,4 +1,4 @@
-"""Activity & Trace Explorer page: Local SQLite traces, Langfuse delivery status, waterfall, and Cloud Explorer."""
+"""Activity & Trace Explorer page: Workspace PostgreSQL traces, Langfuse delivery status, waterfall, and Cloud Explorer."""
 
 from __future__ import annotations
 
@@ -70,7 +70,7 @@ def render(repo: AgentLensRepository, settings: AppSettings) -> None:
         with st.expander("Import Trace (Langfuse-compatible JSON)", expanded=False):
             uploaded = st.file_uploader("Upload trace JSON", type=["json"], key="tr_json_upload")
             if uploaded is not None and agents:
-                if st.button("Import Uploaded Trace into SQLite", key="tr_import_btn"):
+                if st.button("Import Uploaded Trace into Workspace DB", key="tr_import_btn"):
                     try:
                         raw = uploaded.read().decode("utf-8")
                         parsed = parse_langfuse_json_import(raw, fallback_agent_id=agents[0]["id"])
@@ -174,7 +174,7 @@ def render(repo: AgentLensRepository, settings: AppSettings) -> None:
                     )
                 else:
                     st.markdown(
-                        '<span class="sync-pill-local">PENDING / LOCAL SQLITE ONLY</span> (Not sent to Langfuse Cloud)',
+                        '<span class="sync-pill-local">PENDING / WORKSPACE DB ONLY</span> (Not sent to Langfuse Cloud)',
                         unsafe_allow_html=True,
                     )
 
@@ -240,7 +240,7 @@ def render(repo: AgentLensRepository, settings: AppSettings) -> None:
     with tab_langfuse:
         st.subheader("Verified Langfuse Cloud Traces")
         st.caption(
-            "Queries Langfuse Cloud directly via `api.observations.get_many()` — strictly separated from local SQLite records."
+            "Queries Langfuse Cloud directly via `api.observations.get_many()` — strictly separated from workspace database records."
         )
         if not settings.has_langfuse():
             st.warning("Configure Langfuse Public Key, Secret Key, and Base URL in Settings.")
@@ -276,13 +276,13 @@ def render(repo: AgentLensRepository, settings: AppSettings) -> None:
                     st.dataframe(lf_df, width="stretch", hide_index=True)
 
                     agents = repo.list_agents()
-                    if agents and st.button("Sync Fetched Langfuse Traces to Workspace SQLite", key="tr_lf_save_btn"):
+                    if agents and st.button("Sync Fetched Langfuse Traces to Workspace DB", key="tr_lf_save_btn"):
                         fallback_ag = agents[0]["id"]
                         for tr in pulled:
                             tr_copy = dict(tr)
                             spans = tr_copy.pop("spans", [])
                             tr_copy["agent_id"] = fallback_ag
                             repo.insert_trace(tr_copy, spans)
-                        st.success(f"Saved {len(pulled)} Langfuse trace(s) to workspace SQLite.")
+                        st.success(f"Saved {len(pulled)} Langfuse trace(s) to workspace database.")
                 else:
                     st.info(st.session_state["lf_cloud_msg"])
