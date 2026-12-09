@@ -18,6 +18,8 @@ from openai import (
     UnprocessableEntityError,
 )
 
+from src.config import sanitize_secret
+
 
 @dataclass
 class LiveCompletionResult:
@@ -46,7 +48,11 @@ def format_api_error(exc: Exception, provider: str = "nvidia") -> Tuple[Optional
     """Translate OpenAI/NVIDIA SDK exceptions into clear, secret-free user diagnostics."""
     label = provider.upper()
     if isinstance(exc, AuthenticationError):
-        return 401, f"{label} HTTP 401 Unauthorized: Invalid or revoked API key. Verify your key in .env or Settings."
+        return (
+            401,
+            f"{label} HTTP 401 Unauthorized: Invalid or revoked API key. "
+            f"Verify your key in .env, Streamlit Cloud Secrets (Manage app -> Settings -> Secrets), or Settings.",
+        )
     if isinstance(exc, PermissionDeniedError):
         return 403, f"{label} HTTP 403 Forbidden: Your API key does not have access to this model or endpoint."
     if isinstance(exc, BadRequestError):
@@ -96,9 +102,10 @@ def create_chat_completion(
     on_token: Optional[Callable[[str], None]] = None,
 ) -> LiveCompletionResult:
     """Execute a genuine streaming or non-streaming chat completion request."""
+    cleaned_key = sanitize_secret(api_key) or "ollama"
     client = OpenAI(
         base_url=base_url.strip(),
-        api_key=(api_key or "ollama").strip(),
+        api_key=cleaned_key,
         timeout=timeout_sec,
         max_retries=2,
     )

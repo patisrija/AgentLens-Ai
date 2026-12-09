@@ -8,7 +8,7 @@ from unittest.mock import MagicMock, patch
 import httpx
 from openai import AuthenticationError, RateLimitError
 
-from src.config import NVIDIA_DEFAULT_MODEL, AppSettings, _get_secret, estimate_cost_usd, mask_secret
+from src.config import NVIDIA_DEFAULT_MODEL, AppSettings, _get_secret, estimate_cost_usd, mask_secret, sanitize_secret
 from src.db.database import init_db
 from src.db.repository import AgentLensRepository
 from src.observability.demo_agents import DEFAULT_AGENTS, run_demo_agent, run_live_agent
@@ -145,4 +145,9 @@ def test_streamlit_secrets_fallback_and_zero_key_demo_mode(tmp_path: Path) -> No
             assert demo_cfg.demo_mode is True
             assert demo_cfg.has_live_llm() is False
             assert demo_cfg.has_langfuse() is False
+
+    assert sanitize_secret('  "Bearer nvapi-clean-token"  ') == "nvapi-clean-token"
+    with patch.dict("os.environ", {}, clear=True):
+        with patch("streamlit.secrets", {"secrets": {"NVIDIA_API_KEY": '  "nvapi-nested-key"  '}}):
+            assert _get_secret("NVIDIA_API_KEY") == "nvapi-nested-key"
 

@@ -5,7 +5,7 @@ from __future__ import annotations
 import streamlit as st
 
 from src.auth.service import AuthContext, AuthService
-from src.config import NVIDIA_DEFAULT_MODEL, AppSettings, mask_secret
+from src.config import NVIDIA_DEFAULT_MODEL, AppSettings, mask_secret, sanitize_secret
 from src.db.repository import AgentLensRepository
 from src.evaluation.metrics import evaluate_single_trace
 from src.observability.demo_agents import run_demo_agent, run_live_agent
@@ -62,7 +62,7 @@ def render(
                 key="ob_nv_key",
             )
             if new_nv_key.strip():
-                settings.nvidia_api_key = new_nv_key.strip()
+                settings.nvidia_api_key = sanitize_secret(new_nv_key)
             if st.button("Test NVIDIA Connection", key="ob_test_nv"):
                 ok, msg, det = test_llm_connection(
                     provider="nvidia",
@@ -90,7 +90,7 @@ def render(
                 key="ob_oa_key",
             )
             if new_oa_key.strip():
-                settings.openai_api_key = new_oa_key.strip()
+                settings.openai_api_key = sanitize_secret(new_oa_key)
             if st.button("Test OpenAI Connection", key="ob_test_oa"):
                 ok, msg, _ = test_llm_connection(
                     provider="openai",

@@ -16,18 +16,34 @@ DB_PATH = DATA_DIR / "agentlens.db"
 load_dotenv(BASE_DIR / ".env", override=False)
 
 
+def sanitize_secret(value: Optional[str]) -> str:
+    """Trim whitespace, accidental wrapping quotes, and Bearer prefixes from an API key."""
+    s = str(value or "").strip()
+    while len(s) >= 2 and ((s[0] == '"' and s[-1] == '"') or (s[0] == "'" and s[-1] == "'")):
+        s = s[1:-1].strip()
+    if s.lower().startswith("bearer "):
+        s = s[7:].strip()
+    return s
+
+
 def _get_secret(key: str, default: str = "") -> str:
     """Read configuration from environment (.env) first, then Streamlit st.secrets safely."""
-    env_val = os.getenv(key)
-    if env_val is not None and str(env_val).strip() != "":
-        return str(env_val).strip()
+    env_val = sanitize_secret(os.getenv(key))
+    if env_val:
+        return env_val
     try:
         import streamlit as st
 
         if key in st.secrets:
-            val = st.secrets[key]
-            if val is not None and str(val).strip() != "":
-                return str(val).strip()
+            val = sanitize_secret(st.secrets[key])
+            if val:
+                return val
+        for sec_val in st.secrets.values():
+            if isinstance(sec_val, dict) or hasattr(sec_val, "get"):
+                nested = sec_val.get(key)  # type: ignore[union-attr]
+                cleaned = sanitize_secret(nested)
+                if cleaned:
+                    return cleaned
     except Exception:
         pass
     return default

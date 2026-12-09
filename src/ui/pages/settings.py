@@ -5,7 +5,7 @@ from __future__ import annotations
 import streamlit as st
 
 from src.auth.service import AuthContext, AuthService
-from src.config import NVIDIA_CURATED_MODELS, AppSettings, mask_secret
+from src.config import NVIDIA_CURATED_MODELS, AppSettings, mask_secret, sanitize_secret
 from src.db.repository import AgentLensRepository
 from src.db.seed_demo import provision_user_workspace, seed_demo_database
 from src.evaluation.metrics import evaluate_single_trace
@@ -81,7 +81,7 @@ def render(
                 key="set_nv_key",
             )
             if new_nv_key.strip():
-                settings.nvidia_api_key = new_nv_key.strip()
+                settings.nvidia_api_key = sanitize_secret(new_nv_key)
         elif settings.llm_provider == "openai":
             o1, o2 = st.columns(2)
             settings.openai_base_url = o1.text_input("OpenAI Base URL", value=settings.openai_base_url, key="set_oa_url")
@@ -94,7 +94,7 @@ def render(
                 key="set_oa_key",
             )
             if new_oa_key.strip():
-                settings.openai_api_key = new_oa_key.strip()
+                settings.openai_api_key = sanitize_secret(new_oa_key)
         elif settings.llm_provider == "ollama":
             l1, l2 = st.columns(2)
             settings.ollama_base_url = l1.text_input("Ollama Base URL", value=settings.ollama_base_url, key="set_ol_url")
@@ -111,7 +111,7 @@ def render(
                 key="set_cu_key",
             )
             if new_cu_key.strip():
-                settings.custom_api_key = new_cu_key.strip()
+                settings.custom_api_key = sanitize_secret(new_cu_key)
 
         with st.expander("Advanced Generation Defaults", expanded=False):
             g1, g2, g3, g4, g5 = st.columns(5)
@@ -128,7 +128,8 @@ def render(
             )
             settings.gen.stream = g5.checkbox("Stream Default", value=bool(settings.gen.stream), key="set_gen_stream")
 
-        if st.button("Test NVIDIA / LLM Connection & Live Inference", type="primary", key="set_test_llm"):
+        t_col1, t_col2 = st.columns([2, 1])
+        if t_col1.button("Test NVIDIA / LLM Connection & Live Inference", type="primary", key="set_test_llm"):
             if not settings.has_live_llm():
                 st.warning("Provide the required API key / base URL / model first.")
             else:
@@ -146,6 +147,16 @@ def render(
                     st.json(details)
                 else:
                     st.error(msg)
+        if t_col2.button("Reload Secrets from Server", key="set_reload_secrets"):
+            fresh = AppSettings()
+            settings.nvidia_api_key = fresh.nvidia_api_key or settings.nvidia_api_key
+            settings.openai_api_key = fresh.openai_api_key or settings.openai_api_key
+            settings.langfuse_public_key = fresh.langfuse_public_key or settings.langfuse_public_key
+            settings.langfuse_secret_key = fresh.langfuse_secret_key or settings.langfuse_secret_key
+            if fresh.langfuse_base_url:
+                settings.langfuse_base_url = fresh.langfuse_base_url
+            st.success("Reloaded configured secrets from server environment / Streamlit Secrets.")
+            st.rerun()
 
     # --- TAB 2: Langfuse ---
     with tab_lf:
@@ -160,7 +171,7 @@ def render(
             key="set_lf_pk",
         )
         if new_lf_pk.strip():
-            settings.langfuse_public_key = new_lf_pk.strip()
+            settings.langfuse_public_key = sanitize_secret(new_lf_pk)
         new_lf_sk = lc3.text_input(
             f"Secret Key (Status: {mask_secret(settings.langfuse_secret_key)})",
             value="",
@@ -169,7 +180,7 @@ def render(
             key="set_lf_sk",
         )
         if new_lf_sk.strip():
-            settings.langfuse_secret_key = new_lf_sk.strip()
+            settings.langfuse_secret_key = sanitize_secret(new_lf_sk)
 
         b1, b2 = st.columns(2)
         if b1.button("Test Langfuse Connection", type="primary", key="set_test_lf"):
