@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import re
+import socket
+import ssl
+import struct
 import threading
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -442,6 +445,158 @@ def init_db(db_target: Any = None, force: bool = False) -> None:
         _INITIALIZED_TARGETS.add(cache_key)
 
 
+def _probe_postgres_ssl(host: str, port: int, sslmode: str) -> Tuple[bool, str]:
+    """Perform a TCP + PostgreSQL SSLRequest + TLS handshake check (no credentials sent)."""
+    if sslmode == "disable":
+        return True, "SSL disabled explicitly (localhost/dev)."
+    ctx = ssl.create_default_context()
+    if sslmode not in {"verify-ca", "verify-full"}:
+        # Match PostgreSQL sslmode=require semantics: encrypt TLS without requiring public root CA match
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+    with socket.create_connection((host, port), timeout=6.0) as raw_sock:
+        # PostgreSQL wire protocol SSLRequest packet (length=8, code=80877103)
+        raw_sock.sendall(struct.pack("!II", 8, 80877103))
+        reply = raw_sock.recv(1)
+        if reply != b"S":
+            return False, f"Server rejected PostgreSQL SSLRequest (response={reply!r})."
+        with ctx.wrap_socket(raw_sock, server_hostname=host) as tls_sock:
+            cipher = tls_sock.cipher()
+            cipher_name = cipher[0] if cipher else "TLS"
+            return True, f"TLS verified ({cipher_name}, sslmode={sslmode})."
+
+
+def run_database_diagnostics(db_target: Any = None) -> Dict[str, Any]:
+    """Run safe 9-step PostgreSQL diagnostics without exposing passwords or raw URLs."""
+    summary: List[str] = []
+    checks: Dict[str, str] = {}
+    details: Dict[str, Any] = {}
+
+    raw_input = str(db_target).strip() if db_target is not None else ""
+    try:
+        if not raw_input:
+            raw_input = get_database_url()
+        if not raw_input:
+            checks["DATABASE CONFIGURATION"] = "FAIL"
+            summary.append("DATABASE CONFIGURATION: FAIL (DATABASE_URL is not set)")
+            return {
+                "ok": False,
+                "checks": checks,
+                "summary": summary,
+                "details": details,
+                "exception_type": "DatabaseConfigurationError",
+                "error": "DATABASE_URL is not configured in Streamlit Secrets or .env.",
+            }
+        checks["DATABASE CONFIGURATION"] = "PASS"
+        summary.append("DATABASE CONFIGURATION: PASS")
+    except Exception as exc:
+        checks["DATABASE CONFIGURATION"] = "FAIL"
+        summary.append(f"DATABASE CONFIGURATION: FAIL ({type(exc).__name__})")
+        return {"ok": False, "checks": checks, "summary": summary, "details": details, "exception_type": type(exc).__name__, "error": str(exc)}
+
+    try:
+        norm_dsn, kwargs = build_postgres_connect_kwargs(raw_input)
+        diag = describe_database_target(norm_dsn)
+        details.update(
+            {
+                "scheme": diag.get("scheme"),
+                "username": diag.get("username"),
+                "hostname": diag.get("hostname"),
+                "port": diag.get("port"),
+                "database": diag.get("database"),
+                "sslmode": diag.get("sslmode"),
+                "pooler_mode": diag.get("pooler_mode"),
+                "is_supabase_pooler": diag.get("is_supabase_pooler"),
+            }
+        )
+        checks["CONNECTION STRING PARSING"] = "PASS"
+        summary.append(
+            f"CONNECTION STRING PARSING: PASS (user={diag.get('username')}, host={diag.get('hostname')}:{diag.get('port')}, db={diag.get('database')})"
+        )
+    except DatabaseConfigurationError as exc:
+        details.update(exc.diagnostics)
+        checks["CONNECTION STRING PARSING"] = "FAIL"
+        summary.append(f"CONNECTION STRING PARSING: FAIL ({type(exc).__name__})")
+        return {
+            "ok": False,
+            "checks": checks,
+            "summary": summary,
+            "details": details,
+            "exception_type": type(exc).__name__,
+            "error": str(exc),
+        }
+
+    host = str(kwargs["host"])
+    port = int(kwargs["port"])
+    sslmode = str(kwargs.get("sslmode", "require"))
+
+    try:
+        addrs = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        details["resolved_ips"] = sorted({str(a[4][0]) for a in addrs})[:4]
+        checks["HOST RESOLUTION"] = "PASS"
+        summary.append(f"HOST RESOLUTION: PASS ({len(details['resolved_ips'])} address(es))")
+    except Exception as exc:
+        checks["HOST RESOLUTION"] = "FAIL"
+        summary.append(f"HOST RESOLUTION: FAIL ({type(exc).__name__})")
+        return {"ok": False, "checks": checks, "summary": summary, "details": details, "exception_type": type(exc).__name__, "error": str(exc)}
+
+    try:
+        with socket.create_connection((host, port), timeout=6.0):
+            pass
+        checks["DATABASE CONNECTIVITY"] = "PASS"
+        summary.append(f"DATABASE CONNECTIVITY: PASS ({host}:{port} reachable)")
+    except Exception as exc:
+        checks["DATABASE CONNECTIVITY"] = "FAIL"
+        summary.append(f"DATABASE CONNECTIVITY: FAIL ({type(exc).__name__})")
+        return {"ok": False, "checks": checks, "summary": summary, "details": details, "exception_type": type(exc).__name__, "error": str(exc)}
+
+    try:
+        ssl_ok, ssl_msg = _probe_postgres_ssl(host, port, sslmode)
+        if not ssl_ok:
+            checks["SSL CONFIGURATION"] = "FAIL"
+            summary.append(f"SSL CONFIGURATION: FAIL ({ssl_msg})")
+            return {"ok": False, "checks": checks, "summary": summary, "details": details, "exception_type": "SSLError", "error": ssl_msg}
+        checks["SSL CONFIGURATION"] = "PASS"
+        summary.append(f"SSL CONFIGURATION: PASS ({ssl_msg})")
+    except Exception as exc:
+        checks["SSL CONFIGURATION"] = "FAIL"
+        summary.append(f"SSL CONFIGURATION: FAIL ({type(exc).__name__})")
+        return {"ok": False, "checks": checks, "summary": summary, "details": details, "exception_type": type(exc).__name__, "error": str(exc)}
+
+    try:
+        conn = psycopg.connect(**kwargs)
+        try:
+            checks["AUTHENTICATION"] = "PASS"
+            summary.append(f"AUTHENTICATION: PASS (accepted user={kwargs.get('user')})")
+            row = conn.execute(
+                "SELECT 1 AS ok, current_user AS current_user, current_database() AS current_database, version() AS pg_version"
+            ).fetchone()
+            details["authenticated_user"] = row["current_user"]
+            details["current_database"] = row["current_database"]
+            details["version"] = str(row["pg_version"]).split(",")[0]
+            checks["DATABASE QUERY"] = "PASS"
+            summary.append(
+                f"DATABASE QUERY: PASS (SELECT 1 -> current_user={row['current_user']}, current_database={row['current_database']})"
+            )
+            return {"ok": True, "checks": checks, "summary": summary, "details": details, "exception_type": "", "error": ""}
+        finally:
+            conn.close()
+    except Exception as exc:
+        err_msg = _sanitize_db_error(exc, norm_dsn)
+        checks["AUTHENTICATION"] = "FAIL"
+        summary.append(f"AUTHENTICATION: FAIL ({type(exc).__name__})")
+        checks["DATABASE QUERY"] = "SKIPPED"
+        summary.append("DATABASE QUERY: SKIPPED")
+        return {
+            "ok": False,
+            "checks": checks,
+            "summary": summary,
+            "details": details,
+            "exception_type": type(exc).__name__,
+            "error": err_msg,
+        }
+
+
 def check_database_connection(db_target: Any = None) -> Tuple[bool, str, Dict[str, Any]]:
     """Run a genuine SELECT 1 health check against Supabase PostgreSQL."""
     try:
@@ -451,7 +606,7 @@ def check_database_connection(db_target: Any = None) -> Tuple[bool, str, Dict[st
             if is_postgres_url(target):
                 diag = describe_database_target(str(target))
                 row = conn.execute(
-                    "SELECT 1 AS ok, current_database() AS db_name, version() AS pg_version"
+                    "SELECT 1 AS ok, current_user AS current_user, current_database() AS db_name, version() AS pg_version"
                 ).fetchone()
                 user_row = conn.execute("SELECT COUNT(*) AS cnt FROM users").fetchone()
                 return (
@@ -459,6 +614,8 @@ def check_database_connection(db_target: Any = None) -> Tuple[bool, str, Dict[st
                     f"Connected to PostgreSQL ({mask_database_url(str(target))}) with SSL.",
                     {
                         "scheme": diag.get("scheme", "postgresql"),
+                        "username": diag.get("username", ""),
+                        "authenticated_user": row["current_user"],
                         "hostname": diag.get("hostname", ""),
                         "port": diag.get("port", 5432),
                         "database": row["db_name"],

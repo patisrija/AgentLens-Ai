@@ -20,6 +20,7 @@ from src.db.database import (
     mask_database_url,
     parse_and_normalize_postgres_uri,
     resolve_db_target,
+    run_database_diagnostics,
 )
 from src.db.repository import AgentLensRepository
 from src.db.seed_demo import provision_user_workspace
@@ -118,6 +119,50 @@ def test_postgres_connection_error_never_exposes_password() -> None:
         assert mock_conn.call_args.kwargs["host"] == "aws-0-ap-southeast-2.pooler.supabase.com"
         assert mock_conn.call_args.kwargs["port"] == 5432
         assert mock_conn.call_args.kwargs["sslmode"] == "require"
+
+
+def test_run_database_diagnostics_pass_and_auth_fail_never_expose_secrets() -> None:
+    secret_dsn = "postgresql://postgres.proj123:HiddenSecretPass@aws-0-ap-southeast-2.pooler.supabase.com:5432/postgres"
+    fake_addr = [(2, 1, 6, "", ("13.238.183.126", 5432))]
+    fake_conn = MagicMock()
+    fake_conn.execute.return_value.fetchone.return_value = {
+        "ok": 1,
+        "current_user": "postgres",
+        "current_database": "postgres",
+        "pg_version": "PostgreSQL 15.8",
+    }
+
+    with (
+        patch("src.db.database.socket.getaddrinfo", return_value=fake_addr),
+        patch("src.db.database.socket.create_connection", return_value=MagicMock()),
+        patch("src.db.database._probe_postgres_ssl", return_value=(True, "TLS verified (TLS_AES_256_GCM_SHA384)")),
+        patch("src.db.database.psycopg.connect", return_value=fake_conn),
+    ):
+        res = run_database_diagnostics(secret_dsn)
+        assert res["ok"] is True
+        assert res["checks"]["DATABASE CONFIGURATION"] == "PASS"
+        assert res["checks"]["HOST RESOLUTION"] == "PASS"
+        assert res["checks"]["DATABASE CONNECTIVITY"] == "PASS"
+        assert res["checks"]["SSL CONFIGURATION"] == "PASS"
+        assert res["checks"]["AUTHENTICATION"] == "PASS"
+        assert res["checks"]["DATABASE QUERY"] == "PASS"
+        assert "HiddenSecretPass" not in str(res)
+
+    with (
+        patch("src.db.database.socket.getaddrinfo", return_value=fake_addr),
+        patch("src.db.database.socket.create_connection", return_value=MagicMock()),
+        patch("src.db.database._probe_postgres_ssl", return_value=(True, "TLS verified")),
+        patch(
+            "src.db.database.psycopg.connect",
+            side_effect=psycopg.OperationalError('FATAL: password authentication failed for user "postgres"'),
+        ),
+    ):
+        fail_res = run_database_diagnostics(secret_dsn)
+        assert fail_res["ok"] is False
+        assert fail_res["checks"]["SSL CONFIGURATION"] == "PASS"
+        assert fail_res["checks"]["AUTHENTICATION"] == "FAIL"
+        assert fail_res["exception_type"] == "OperationalError"
+        assert "HiddenSecretPass" not in str(fail_res)
 
 
 def _has_real_database_url() -> bool:

@@ -13,7 +13,22 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = BASE_DIR / "data"
 DB_PATH = DATA_DIR / "agentlens.db"
 
-load_dotenv(BASE_DIR / ".env", override=False)
+_ENV_PATH = BASE_DIR / ".env"
+load_dotenv(_ENV_PATH, override=False)
+_DOTENV_MTIME: Optional[float] = _ENV_PATH.stat().st_mtime if _ENV_PATH.exists() else None
+
+
+def _refresh_dotenv_if_changed() -> None:
+    """Reload .env only when its file modification timestamp changes on disk."""
+    global _DOTENV_MTIME
+    try:
+        if _ENV_PATH.exists():
+            cur_mtime = _ENV_PATH.stat().st_mtime
+            if _DOTENV_MTIME is None or cur_mtime > _DOTENV_MTIME:
+                load_dotenv(_ENV_PATH, override=True)
+                _DOTENV_MTIME = cur_mtime
+    except Exception:
+        pass
 
 
 def sanitize_secret(value: Optional[str]) -> str:
@@ -28,6 +43,7 @@ def sanitize_secret(value: Optional[str]) -> str:
 
 def _get_secret(key: str, default: str = "") -> str:
     """Read configuration from Streamlit st.secrets first (authoritative on Cloud), then .env/environment."""
+    _refresh_dotenv_if_changed()
     try:
         import streamlit as st
 

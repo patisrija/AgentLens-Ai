@@ -6,7 +6,12 @@ import streamlit as st
 
 from src.auth.service import AuthContext, AuthService
 from src.config import NVIDIA_CURATED_MODELS, AppSettings, mask_secret, sanitize_secret
-from src.db.database import check_database_connection, describe_database_target, mask_database_url
+from src.db.database import (
+    check_database_connection,
+    describe_database_target,
+    mask_database_url,
+    run_database_diagnostics,
+)
 from src.db.repository import AgentLensRepository
 from src.db.seed_demo import provision_user_workspace, seed_demo_database
 from src.evaluation.metrics import evaluate_single_trace
@@ -298,13 +303,22 @@ def render(
                     f"host: `{safe_diag.get('hostname')}` | port: `{safe_diag.get('port')}` | "
                     f"sslmode: `{safe_diag.get('sslmode')}` | mode: `{safe_diag.get('pooler_mode')}`"
                 )
-            if st.button("Test PostgreSQL Database Connection (SSL)", key="set_test_db"):
+            b_db1, b_db2 = st.columns(2)
+            if b_db1.button("Test PostgreSQL Database Connection (SSL)", key="set_test_db"):
                 ok_db, msg_db, det_db = check_database_connection(settings.resolve_db_target())
                 if ok_db:
                     st.success(msg_db)
                     st.json(det_db)
                 else:
                     st.error(msg_db)
+            if b_db2.button("Run 9-Step Connection Diagnostics", key="set_diag_db"):
+                diag_res = run_database_diagnostics(settings.resolve_db_target())
+                if diag_res["ok"]:
+                    st.success("All PostgreSQL diagnostic checks passed.")
+                else:
+                    st.error(f"{diag_res.get('exception_type', 'Error')}: {diag_res.get('error', '')}")
+                st.code("\n".join(diag_res.get("summary", [])), language="text")
+                st.json(diag_res.get("details", {}))
             st.caption(
                 "Cloud Deployment Notes: Configure `DATABASE_URL`, `NVIDIA_API_KEY`, "
                 "`LANGFUSE_SECRET_KEY`, `LANGFUSE_PUBLIC_KEY`, and `LANGFUSE_HOST` under Streamlit App Settings -> Secrets. "

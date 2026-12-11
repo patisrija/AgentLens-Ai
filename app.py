@@ -6,7 +6,7 @@ import streamlit as st
 
 from src.auth.service import AuthContext, AuthService
 from src.config import AppSettings
-from src.db.database import DatabaseConfigurationError, init_db, resolve_db_target
+from src.db.database import DatabaseConfigurationError, init_db, resolve_db_target, run_database_diagnostics
 from src.db.repository import AgentLensRepository
 from src.db.seed_demo import seed_demo_database
 from src.external.ingest_server import ensure_ingest_server_running
@@ -106,6 +106,10 @@ def main() -> None:
         if getattr(exc, "diagnostics", None):
             st.caption("Parsed Connection Diagnostics (Credentials Hidden):")
             st.json(exc.diagnostics)
+        diag_res = run_database_diagnostics()
+        if diag_res.get("summary"):
+            st.caption("Automated Connection Checks:")
+            st.code("\n".join(diag_res["summary"]), language="text")
         st.markdown(
             """
             Configure `DATABASE_URL` in **Streamlit Community Cloud → Manage app → Settings → Secrets**
